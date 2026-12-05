@@ -1,9 +1,9 @@
-import { existsSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import path from "node:path";
 import { ts } from "ts-morph";
 import type { ConfigReport, EdgeKind, ExcludedDirectory, ImportStatus, SkippedFile } from "./types.ts";
-import { isCodeFile, isDeclarationFile, toPosix } from "./walk.ts";
+import { isCodeFile, isDeclarationFile, MAX_FILE_BYTES, toPosix } from "./walk.ts";
 
 type Alias = {
   pattern: string;
@@ -49,7 +49,8 @@ export function createResolver(index: RepositoryIndex): Resolver {
   const nearestConfig = new Map<string, string | null>();
   const loaded = new Map<string, LoadedConfig>();
   const reports = new Map<string, ConfigReport>();
-  const noConfig = loadDefaults();
+  const host = repositoryHost(root);
+  const noConfig = loadDefaults(root);
 
   const findConfig = (dir: string): string | null => {
     const cached = nearestConfig.get(dir);
@@ -57,7 +58,7 @@ export function createResolver(index: RepositoryIndex): Resolver {
     let found: string | null = null;
     for (const name of CONFIG_NAMES) {
       const candidate = path.join(dir, name);
-      if (existsSync(candidate)) {
+      if (host.fileExists(candidate)) {
         found = candidate;
         break;
       }
@@ -76,7 +77,7 @@ export function createResolver(index: RepositoryIndex): Resolver {
     if (!configPath) return noConfig;
     const existing = loaded.get(configPath);
     if (existing) return existing;
-    const { config, report } = loadConfig(root, configPath);
+    const { config, report } = loadConfig(root, configPath, host);
     loaded.set(configPath, config);
     reports.set(configPath, report);
     return config;
@@ -116,13 +117,11 @@ export function createResolver(index: RepositoryIndex): Resolver {
 
   const classifyExistingPath = (absolute: string): ImportStatus | null => {
     if (!isInside(root, absolute)) return { status: "external", external: "outside-root" };
-    const stat = statSync(absolute, { throwIfNoEntry: false });
-    if (!stat) return null;
     const relativePath = toPosix(path.relative(root, absolute));
-    if (stat.isDirectory()) {
+    if (host.directoryExists(absolute)) {
       return { status: "unresolved", reason: "directory-without-index", detail: `${relativePath || "."}/ has no index file` };
     }
-    return classifyInRepository(relativePath);
+    return host.fileExists(absolute) ? classifyInRepository(relativePath) : null;
   };
 
   const resolve = (fromAbsolute: string, specifier: string, kind: EdgeKind): ImportStatus => {
@@ -130,7 +129,7 @@ export function createResolver(index: RepositoryIndex): Resolver {
 
     const config = configFor(fromAbsolute);
     const mode = resolutionMode(fromAbsolute, kind, config.options);
-    const result = ts.resolveModuleName(specifier, fromAbsolute, config.options, ts.sys, config.cache, undefined, mode);
+    const result = ts.resolveModuleName(specifier, fromAbsolute, config.options, host, config.cache, undefined, mode);
     const resolved = result.resolvedModule;
 
     if (resolved) {
@@ -197,7 +196,8 @@ export function createResolver(index: RepositoryIndex): Resolver {
       const absolute = path.resolve(config.baseUrl, bare);
       const existing = classifyExistingPath(absolute);
       if (existing) return existing;
-      if (isInside(root, absolute) && existsSync(path.resolve(config.baseUrl, bare.split("/")[0]))) {
+      const first = path.resolve(config.baseUrl, bare.split("/")[0]);
+      if (isInside(root, absolute) && (host.directoryExists(first) || host.fileExists(first))) {
         return {
           status: "unresolved",
           reason: "file-not-found",
@@ -215,15 +215,56 @@ export function createResolver(index: RepositoryIndex): Resolver {
   };
 }
 
-function loadDefaults(): LoadedConfig {
-  const options = normaliseOptions({});
-  return { options, cache: ts.createModuleResolutionCache(process.cwd(), (x) => x, options), aliases: [], baseUrl: null };
+// TypeScript follows config inheritance and package metadata before returning a
+// module target. Apply the repository boundary to every filesystem callback.
+function repositoryHost(root: string) {
+  const realRoot = realpathSync(root);
+  function checkedPath(file: string) {
+    const absolute = path.resolve(root, file);
+    if (!isInside(root, absolute)) return undefined;
+    try {
+      const real = realpathSync(absolute);
+      return isInside(realRoot, real) ? real : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return {
+    useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
+    getCurrentDirectory: () => root,
+    realpath(file: string) {
+      const real = checkedPath(file);
+      return real ? path.join(root, path.relative(realRoot, real)) : path.resolve(root, file);
+    },
+    fileExists(file: string) {
+      const real = checkedPath(file);
+      return !!real && statSync(real, { throwIfNoEntry: false })?.isFile() === true;
+    },
+    directoryExists(directory: string) {
+      const real = checkedPath(directory);
+      return !!real && statSync(real, { throwIfNoEntry: false })?.isDirectory() === true;
+    },
+    readFile(file: string) {
+      const real = checkedPath(file);
+      if (!real) return undefined;
+      const stat = statSync(real, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size > MAX_FILE_BYTES) return undefined;
+      return ts.sys.readFile(real);
+    },
+    // walkRepository already selected the input files. Do not expand config globs here.
+    readDirectory: () => [],
+  };
 }
 
-function loadConfig(root: string, configPath: string): { config: LoadedConfig; report: ConfigReport } {
-  const read = ts.readConfigFile(configPath, ts.sys.readFile);
+function loadDefaults(root: string): LoadedConfig {
+  const options = normaliseOptions({});
+  return { options, cache: ts.createModuleResolutionCache(root, (x) => x, options), aliases: [], baseUrl: null };
+}
+
+function loadConfig(root: string, configPath: string, host: ReturnType<typeof repositoryHost>): { config: LoadedConfig; report: ConfigReport } {
+  const read = ts.readConfigFile(configPath, host.readFile);
   const dir = path.dirname(configPath);
-  const parsed = ts.parseJsonConfigFileContent(read.config ?? {}, ts.sys, dir, undefined, configPath);
+  const parsed = ts.parseJsonConfigFileContent(read.config ?? {}, host, dir, undefined, configPath);
   const errors = [read.error, ...parsed.errors]
     .filter((d): d is ts.Diagnostic => d !== undefined && !IGNORED_CONFIG_CODES.has(d.code))
     .map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
