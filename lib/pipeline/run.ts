@@ -5,7 +5,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { parseSelection, selectFiles } from "../parser/index.ts";
 import { SCHEMA_VERSION } from "../parser/types.ts";
 import type { Database, Enums } from "../supabase/database.types.ts";
-import { downloadArchive, resolveHeadCommit, type Repository } from "./github.ts";
+import { downloadArchive, resolveHeadCommit, PipelineError, type Repository } from "./github.ts";
 import { STALE_AFTER_MS } from "./stages.ts";
 import { storeResult, storedCoverage } from "./store.ts";
 
@@ -111,6 +111,7 @@ export async function claimAnalysis(db: Db, analysisId: string): Promise<Claimed
     .or(`status.neq.running,started_at.lt.${staleBefore}`)
     .select("organization_id, started_at, projects!inner(repo_owner, repo_name)")
     .maybeSingle();
+  if (error?.code === "PCA01") throw new PipelineError("Analysis capacity reached. Try again after a running analysis finishes.");
   if (error) throw new Error(`Starting analysis ${analysisId} failed: ${error.message}`);
   if (!data) throw new AlreadyRunningError(`Analysis ${analysisId} is already running, or doesn't exist`);
   // The claim just set it, so a null here means the update didn't do what it says.

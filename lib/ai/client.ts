@@ -1,8 +1,6 @@
 import OpenAI from "openai";
-import { wrapOpenAI } from "langsmith/wrappers/openai";
 
-// The one place the AI client is constructed. A client built anywhere else
-// would work and silently go untraced, so nothing else imports "openai".
+// Keep the provider client uninstrumented. Task-level traces omit inputs and outputs.
 
 // Exact snapshots, never a moving alias: an alias changes the model under a
 // cached answer without changing its key. Each model is part of its own
@@ -30,7 +28,7 @@ export function ai(): OpenAI {
   if (client) return client;
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey) throw new Error("OPENAI_API_KEY isn't set in .env.local, so nothing can be explained");
-  client = wrapOpenAI(new OpenAI({ apiKey }), { tracingEnabled: tracingStatus().on });
+  client = new OpenAI({ apiKey });
   return client;
 }
 
@@ -40,5 +38,5 @@ export function ai(): OpenAI {
  * under it. With tracing off the function runs exactly the same, untraced.
  */
 export function traceConfig(name: string) {
-  return { name, run_type: "chain", tracingEnabled: tracingStatus().on } as const;
+  return { name, run_type: "chain", tracingEnabled: tracingStatus().on, processInputs: () => ({}), processOutputs: () => ({}) } as const;
 }

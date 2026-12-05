@@ -1,5 +1,3 @@
-import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { x as extract } from "tar";
 
 export type Repository = { owner: string; name: string };
@@ -10,6 +8,9 @@ export const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
 
 // A hung request would otherwise hold the run in its stage until it goes stale.
 // The archive's limit covers streaming the whole body, so it's far longer.
+const MAX_EXPANDED_BYTES = 256 * 1024 * 1024;
+const MAX_ENTRIES = 20_000;
+const MAX_SOURCE_BYTES = 1024 * 1024;
 const API_TIMEOUT_MS = 15_000;
 const ARCHIVE_TIMEOUT_MS = 5 * 60_000;
 
@@ -93,7 +94,9 @@ export async function fetchFileAt({ owner, name }: Repository, sha: string, file
   );
   if (response.status === 404) return null;
   if (!response.ok) throw new PipelineError(`${what} failed: GitHub answered ${response.status}`);
-  return Buffer.from(await withTimeout(what, API_TIMEOUT_MS, () => response.arrayBuffer()));
+  if (!response.body) throw new PipelineError(`${what} returned no file`);
+  const limited = response.body.pipeThrough(byteLimit(MAX_SOURCE_BYTES, "Source file"));
+  return Buffer.from(await withTimeout(what, API_TIMEOUT_MS, () => new Response(limited).arrayBuffer()));
 }
 
 // Streams the archive straight into the directory, dropping GitHub's
@@ -112,17 +115,43 @@ export async function downloadArchive({ owner, name }: Repository, sha: string, 
   const declared = Number(response.headers.get("content-length"));
   if (declared > MAX_ARCHIVE_BYTES) throw tooLarge(owner, name);
 
-  // content-length isn't always sent, so the limit is enforced on the bytes too.
   let received = 0;
-  const limit = new Transform({
-    transform(chunk: Buffer, _encoding, done) {
-      received += chunk.byteLength;
-      done(received > MAX_ARCHIVE_BYTES ? tooLarge(owner, name) : null, chunk);
+  const compressed = response.body.pipeThrough(byteLimit(MAX_ARCHIVE_BYTES, "Compressed archive", (bytes) => { received = bytes; }));
+  const expanded = compressed.pipeThrough(new DecompressionStream("gzip")).pipeThrough(byteLimit(MAX_EXPANDED_BYTES, "Expanded archive"));
+  let entries = 0;
+  let writtenBytes = 0;
+  await withTimeout(what, ARCHIVE_TIMEOUT_MS, () => extract({
+    input: expanded,
+    cwd: directory,
+    strip: 1,
+    strict: true,
+    preserveOwner: false,
+    maxDepth: 128,
+    maxMetaEntrySize: 65536,
+    jobs: 2,
+    filter(entryPath, entry) {
+      if (++entries > MAX_ENTRIES) throw new PipelineError("Archive contains too many entries");
+      // A source analysis needs regular files and directories. Links and devices are never materialized.
+      if (entry.type !== "File" && entry.type !== "Directory") return false;
+      if (entryPath.startsWith("/") || entryPath.includes("\\") || entryPath.split("/").includes("..")) return false;
+      writtenBytes += entry.size;
+      if (writtenBytes > MAX_EXPANDED_BYTES) throw new PipelineError("Archive exceeds the extracted file budget");
+      return true;
+    },
+  }));
+  return received;
+}
+
+function byteLimit(max: number, label: string, onProgress?: (bytes: number) => void) {
+  let bytes = 0;
+  return new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+    transform(chunk, controller) {
+      bytes += chunk.byteLength;
+      if (bytes > max) throw new PipelineError(`${label} exceeds the ${max}-byte limit`);
+      onProgress?.(bytes);
+      controller.enqueue(chunk);
     },
   });
-  const body = response.body;
-  await withTimeout(what, ARCHIVE_TIMEOUT_MS, () => pipeline(Readable.from(chunks(body)), limit, extract({ cwd: directory, strip: 1 })));
-  return received;
 }
 
 // An aborted fetch throws a bare "TimeoutError"; the failed row should say what timed out.
@@ -134,21 +163,6 @@ async function withTimeout<T>(what: string, ms: number, run: () => Promise<T>): 
       throw new PipelineError(`${what} took longer than ${ms / 1000} seconds, so it was stopped`, { cause: error });
     }
     throw error;
-  }
-}
-
-// Read through the reader rather than Readable.fromWeb: the app's DOM types
-// and Node's stream types disagree about the body, and this needs no cast.
-async function* chunks(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
-  const reader = body.getReader();
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      yield value;
-    }
-  } finally {
-    reader.releaseLock();
   }
 }
 

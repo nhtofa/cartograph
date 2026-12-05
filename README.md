@@ -138,12 +138,13 @@ NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=
 SUPABASE_SECRET_KEY=
 
 # LANGSMITH
-LANGSMITH_TRACING=true
+LANGSMITH_TRACING=false
 LANGSMITH_API_KEY=
 LANGSMITH_PROJECT=cartograph
 LANGSMITH_ENDPOINT=https://api.smith.langchain.com
 
 # OPENAI
+CARTOGRAPH_AI_INCLUDE_SOURCE=false
 OPENAI_API_KEY=
 
 # Agent Service (deep-agent/, `pnpm dev` there).
@@ -178,3 +179,4 @@ detailed explanations, cool features, and exercises to boost your skills. Give i
 <a href="https://jsm.dev/ai" target="_blank">
   <img src="public/readme/readme-jsmpro.webp" alt="Project Banner">
 </a>
+AI explanations use repository structure by default. Set `CARTOGRAPH_AI_INCLUDE_SOURCE=true` to include excerpts of public source files after filtering recognized credential patterns. LangSmith tracing is opt-in, and only records task timing without model prompts or answers.

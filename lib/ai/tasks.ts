@@ -1,3 +1,4 @@
+import { includeSource, protectPrompt } from "./privacy.ts";
 import { createHash } from "node:crypto";
 import { isModelRole, MODEL_ROLES, type ModelRole } from "../roles.ts";
 import { traceable } from "langsmith/traceable";
@@ -37,7 +38,7 @@ const MAX_SOURCE_CHARS = 120_000;
 const EXCERPT_LINES = 60;
 
 export function cacheKey(task: Task, model: string, input: unknown): string {
-  return createHash("sha256").update(JSON.stringify({ task, version: PROMPT_VERSION, model, input })).digest("hex");
+  return createHash("sha256").update(JSON.stringify({ task, version: PROMPT_VERSION, includeSource: includeSource(), model, input })).digest("hex");
 }
 
 export async function explainFile(input: FileInput, deps: { cache: Cache; source: SourceOf }): Promise<Explanation> {
@@ -46,7 +47,7 @@ export async function explainFile(input: FileInput, deps: { cache: Cache; source
     const key = cacheKey("explain-file", model, question);
     const hit = await deps.cache.read(key);
     if (hit !== null) return { body: hit, model, cached: true };
-    const body = await complete(model, EXPLAIN_FILE_SYSTEM, explainFileMessage(question, capped(await deps.source())));
+    const body = await complete(model, EXPLAIN_FILE_SYSTEM, explainFileMessage(question, includeSource() ? capped(await deps.source()) : "Source withheld by repository policy."));
     await deps.cache.write({ key, task: "explain-file", model, body });
     return { body, model, cached: false };
   }, traceConfig("explain-file"));
@@ -76,12 +77,12 @@ export async function classifyFile(input: ClassifyInput, deps: { cache: Cache; s
     const key = cacheKey("classify-file", model, question);
     const hit = await deps.cache.read(key);
     if (hit !== null) return { role: parseRole(hit), cached: true };
-    const excerpt = (await deps.source()).split("\n").slice(0, EXCERPT_LINES).join("\n");
+    const excerpt = includeSource() ? capped((await deps.source()).split("\n").slice(0, EXCERPT_LINES).join("\n")) : "Source withheld by repository policy.";
     const response = await ai().chat.completions.create({
       model,
       messages: [
         { role: "system", content: CLASSIFY_SYSTEM },
-        { role: "user", content: classifyMessage(question, excerpt) },
+        { role: "user", content: protectPrompt(classifyMessage(question, excerpt)) },
       ],
       reasoning_effort: "low",
       response_format: {
@@ -128,7 +129,7 @@ async function complete(model: string, system: string, user: string): Promise<st
     model,
     messages: [
       { role: "system", content: system },
-      { role: "user", content: user },
+      { role: "user", content: protectPrompt(user) },
     ],
     reasoning_effort: "low",
     verbosity: "low",

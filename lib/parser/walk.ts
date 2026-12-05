@@ -92,6 +92,7 @@ export function walkRepository(root: string): WalkResult {
 
   const within = (project: CurrentProject, relativePath: string) => withinProject(project.path, relativePath);
 
+  let selectedBytes = 0;
   const visit = (absoluteDir: string, parent: CurrentProject | null): void => {
     const entries = readdirSync(absoluteDir, { withFileTypes: true }).sort((a, b) =>
       a.name.localeCompare(b.name),
@@ -152,7 +153,11 @@ export function walkRepository(root: string): WalkResult {
 
       const candidate = readCandidate(absolutePath, relativePath, project.path, project.adapter.reachedBy(within(project, relativePath)));
       if ("reason" in candidate) result.skipped.push(candidate);
-      else result.candidates.push(candidate);
+      else {
+        selectedBytes += candidate.bytes;
+        if (selectedBytes > 32 * 1024 * 1024) throw new Error("Repository exceeds the 32 MiB source parsing budget");
+        result.candidates.push(candidate);
+      }
     }
   };
 
@@ -169,6 +174,7 @@ function safeStat(absolutePath: string): "directory" | "file" | "missing" {
 function readPackage(absolutePath: string): { name: string | null; dependencies: Set<string> } | null {
   let parsed: unknown;
   try {
+    if (statSync(absolutePath).size > MAX_FILE_BYTES) return null;
     parsed = JSON.parse(readFileSync(absolutePath, "utf8"));
   } catch {
     // An unreadable package.json declares nothing; it isn't a code file, so it isn't counted.
@@ -192,6 +198,10 @@ function readCandidate(
 ): CandidateFile | SkippedFile {
   let buffer: Buffer;
   try {
+    const bytes = statSync(absolutePath).size;
+    if (bytes > MAX_FILE_BYTES) {
+      return { path: relativePath, reason: "too-large", detail: `${bytes} bytes, limit ${MAX_FILE_BYTES}` };
+    }
     buffer = readFileSync(absolutePath);
   } catch (error) {
     return { path: relativePath, reason: "unreadable", detail: error instanceof Error ? error.message : String(error) };

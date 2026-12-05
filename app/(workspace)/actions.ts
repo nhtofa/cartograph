@@ -45,6 +45,7 @@ export async function rerunAnalysis(analysisId: string): Promise<FormState> {
   try {
     start(await claimAnalysis(createAdminSupabase(), analysisId));
   } catch (error) {
+    if (error instanceof PipelineError) return { error: error.message };
     if (error instanceof AlreadyRunningError) return { error: "It's already running" };
     throw error;
   }
